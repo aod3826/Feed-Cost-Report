@@ -15,28 +15,42 @@ import {
   ChevronRight,
   TrendingDown,
   Download,
-  FileText
+  FileText,
+  Minus,
+  LogIn,
+  LogOut,
+  Save
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import html2canvas from 'html2canvas';
+import { jsPDF } from 'jspdf';
+import { auth, db, loginWithGoogle, logout, handleFirestoreError, OperationType } from './lib/firebase';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import { collection, query, where, onSnapshot, doc, setDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 
-interface Ingredient {
+interface Material {
   id: string;
   name: string;
-  weightPerBag: number;
-  usageAmount: number;
-  usageUnit: 'bag' | 'kg';
-  pricePerBag: number;
   category: string;
+  weightPerBag: number;
+  pricePerBag: number;
+  usageUnit: 'bag' | 'kg';
+}
+
+interface Ingredient extends Material {
+  usageAmount: number;
 }
 
 interface RecipeHistory {
   id: string;
-  date: string;
+  date?: string;
+  createdAt?: any;
   name: string;
   totalWeight: number;
   totalCost: number;
   costPerKg: number;
   categoryBreakdown: Record<string, number>;
+  ingredients?: Ingredient[];
 }
 
 const INITIAL_SAVED_INGREDIENTS = {
@@ -45,23 +59,94 @@ const INITIAL_SAVED_INGREDIENTS = {
   'กลุ่มยา': ['ไซลีน โมโนไฮโดรคลอ', 'แอสไทมูลิน 10']
 };
 
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
-
 export default function App() {
-  const [ingredients, setIngredients] = useState<Ingredient[]>([]);
+  const [user, setUser] = useState<User | null>(null);
+  const [dbMaterials, setDbMaterials] = useState<Material[]>([]);
+  const [ingredients, setIngredients] = useState<Ingredient[]>(() => {
+    try {
+      const saved = localStorage.getItem('active_ingredients');
+      return saved ? JSON.parse(saved) : [];
+    } catch { return []; }
+  });
   const [history, setHistory] = useState<RecipeHistory[]>([]);
-  const [savedCategories, setSavedCategories] = useState<Record<string, string[]>>(INITIAL_SAVED_INGREDIENTS);
+  const [savedCategories, setSavedCategories] = useState<Record<string, string[]>>(() => {
+    try {
+      const saved = localStorage.getItem('active_categories');
+      return saved ? JSON.parse(saved) : INITIAL_SAVED_INGREDIENTS;
+    } catch { return INITIAL_SAVED_INGREDIENTS; }
+  });
   const [newName, setNewName] = useState('');
   const [newWeight, setNewWeight] = useState<string>('');
   const [newUsageAmount, setNewUsageAmount] = useState<string>('');
   const [newUsageUnit, setNewUsageUnit] = useState<'bag' | 'kg'>('bag');
   const [newPrice, setNewPrice] = useState<string>('');
   const [newCategory, setNewCategory] = useState<string>('วัตถุดิบหลัก');
-  const [recipeName, setRecipeName] = useState('สูตรหมูเล็ก');
+  const [recipeName, setRecipeName] = useState(() => localStorage.getItem('active_recipe_name') || 'สูตรหมูเล็ก');
+  const [activeRecipeId, setActiveRecipeId] = useState<string | null>(() => localStorage.getItem('active_recipe_id') || null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
+
+  useEffect(() => {
+    localStorage.setItem('active_ingredients', JSON.stringify(ingredients));
+  }, [ingredients]);
+
+  useEffect(() => {
+    localStorage.setItem('active_categories', JSON.stringify(savedCategories));
+  }, [savedCategories]);
+
+  useEffect(() => {
+    localStorage.setItem('active_recipe_name', recipeName);
+  }, [recipeName]);
+
+  useEffect(() => {
+    if (activeRecipeId) {
+      localStorage.setItem('active_recipe_id', activeRecipeId);
+    } else {
+      localStorage.removeItem('active_recipe_id');
+    }
+  }, [activeRecipeId]);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      if (!currentUser) {
+        setDbMaterials([]);
+        setHistory([]);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const q = query(collection(db, 'materials'), where('userId', '==', user.uid));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const mats: Material[] = [];
+      snapshot.forEach(doc => mats.push({ id: doc.id, ...doc.data() } as Material));
+      setDbMaterials(mats);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, 'materials');
+    });
+    return () => unsubscribe();
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    const q = query(collection(db, 'recipes'), where('userId', '==', user.uid));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const recs: RecipeHistory[] = [];
+      snapshot.forEach(doc => recs.push({ id: doc.id, ...doc.data() } as RecipeHistory));
+      setHistory(recs.sort((a,b) => {
+        const timeA = a.createdAt?.toMillis ? a.createdAt.toMillis() : new Date(a.date || 0).getTime();
+        const timeB = b.createdAt?.toMillis ? b.createdAt.toMillis() : new Date(b.date || 0).getTime();
+        return timeB - timeA;
+      }));
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, 'recipes');
+    });
+    return () => unsubscribe();
+  }, [user]);
 
   useEffect(() => {
     if (newCategory === 'วิตามิน/อาหารเสริม' || newCategory === 'กลุ่มยา') {
@@ -71,17 +156,34 @@ export default function App() {
     }
   }, [newCategory]);
 
-  const addIngredient = () => {
+  const addIngredient = async () => {
     if (!newName || !newWeight || !newUsageAmount) return;
     
-    const newItem: Ingredient = {
+    const newMaterial: Material = {
       id: crypto.randomUUID(),
       name: newName,
       weightPerBag: parseFloat(newWeight) || 0,
-      usageAmount: parseFloat(newUsageAmount) || 0,
       usageUnit: newUsageUnit,
       pricePerBag: parseFloat(newPrice) || 0,
       category: newCategory
+    };
+
+    if (user) {
+      try {
+        await setDoc(doc(db, 'materials', newMaterial.id), {
+          ...newMaterial,
+          userId: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, 'materials');
+      }
+    }
+
+    const newItem: Ingredient = {
+      ...newMaterial,
+      usageAmount: parseFloat(newUsageAmount) || 0,
     };
 
     setIngredients([...ingredients, newItem]);
@@ -91,7 +193,12 @@ export default function App() {
     if (!allNames.includes(newName)) {
       setSavedCategories(prev => ({
         ...prev,
-        [newCategory]: [newName, ...prev[newCategory as keyof typeof INITIAL_SAVED_INGREDIENTS] || []].slice(0, 15)
+        [newCategory]: Array.from(new Set([newName, ...(prev[newCategory] || [])])).slice(0, 15)
+      }));
+    } else if (!savedCategories[newCategory]) {
+      setSavedCategories(prev => ({
+        ...prev,
+        [newCategory]: []
       }));
     }
 
@@ -106,22 +213,98 @@ export default function App() {
     setIngredients(ingredients.filter(item => item.id !== id));
   };
 
-  const saveRecipe = () => {
+  const updateIngredientUsage = (id: string, delta: number) => {
+    setIngredients(prev => prev.map(item => {
+      if (item.id === id) {
+        const step = item.usageUnit === 'kg' ? 0.5 : 1;
+        const newUsage = Math.max(0, item.usageAmount + (delta * step));
+        return { ...item, usageAmount: newUsage };
+      }
+      return item;
+    }));
+  };
+
+  const updateIngredientPrice = async (id: string, newPrice: number) => {
+    setIngredients(prev => prev.map(item => item.id === id ? { ...item, pricePerBag: newPrice } : item));
+    if (user) {
+      try {
+        await updateDoc(doc(db, 'materials', id), {
+          pricePerBag: newPrice,
+          updatedAt: serverTimestamp()
+        });
+      } catch (error) {
+        // Just log it or handle
+        console.error("Failed to update price in db", error);
+      }
+    }
+  };
+
+  const updateRecipe = async () => {
+    if (!activeRecipeId || ingredients.length === 0 || !user) return;
+    try {
+      await updateDoc(doc(db, 'recipes', activeRecipeId), {
+        name: recipeName || `สูตร_${(history.length + 1).toString().padStart(2, '0')}`,
+        totalWeight: totals.weight,
+        totalCost: totals.cost,
+        costPerKg: totals.costPerKg,
+        categoryBreakdown: totals.byCategory,
+        ingredients: ingredients,
+      });
+      alert('อัปเดตสูตรสำเร็จ');
+    } catch (error) {
+      alert('เกิดข้อผิดพลาดในการอัปเดตข้อมูล');
+      handleFirestoreError(error, OperationType.UPDATE, 'recipes');
+    }
+  };
+
+  const saveRecipeAsNew = async () => {
     if (ingredients.length === 0) return;
     
-    const newRecord: RecipeHistory = {
-      id: crypto.randomUUID(),
-      date: new Date().toLocaleString('th-TH'),
-      name: recipeName || `สูตร_${(history.length + 1).toString().padStart(2, '0')}`,
-      totalWeight: totals.weight,
-      totalCost: totals.cost,
-      costPerKg: totals.costPerKg,
-      categoryBreakdown: totals.byCategory
-    };
+    const newRecordId = crypto.randomUUID();
+    const newRecordDate = new Date().toLocaleString('th-TH');
+    
+    if (user) {
+      try {
+        await setDoc(doc(db, 'recipes', newRecordId), {
+          userId: user.uid,
+          name: recipeName || `สูตร_${(history.length + 1).toString().padStart(2, '0')}`,
+          createdAt: serverTimestamp(),
+          totalWeight: totals.weight,
+          totalCost: totals.cost,
+          costPerKg: totals.costPerKg,
+          categoryBreakdown: totals.byCategory,
+          ingredients: ingredients
+        });
+        setActiveRecipeId(newRecordId);
+        alert('บันทึกเป็นสูตรใหม่สำเร็จ');
+      } catch (error) {
+         alert('เกิดข้อผิดพลาดในการบันทึกข้อมูล');
+         handleFirestoreError(error, OperationType.CREATE, 'recipes');
+      }
+    } else {
+      const newRecord: RecipeHistory = {
+        id: newRecordId,
+        date: newRecordDate,
+        name: recipeName || `สูตร_${(history.length + 1).toString().padStart(2, '0')}`,
+        totalWeight: totals.weight,
+        totalCost: totals.cost,
+        costPerKg: totals.costPerKg,
+        categoryBreakdown: totals.byCategory,
+        ingredients: ingredients
+      };
 
-    setHistory([newRecord, ...history]);
-    setIngredients([]); // Clear for next batch
+      setHistory([newRecord, ...history]);
+      setActiveRecipeId(newRecord.id);
+      alert('บันทึกสูตรใหม่สำเร็จ');
+    }
   };
+
+  const clearTable = () => {
+    setIngredients([]);
+    setRecipeName('');
+    setActiveRecipeId(null);
+  };
+
 
   const totals = useMemo(() => {
     let totalWeight = 0;
@@ -298,45 +481,64 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen w-full flex flex-col overflow-hidden border-[12px] border-[#141414] bg-[#E4E3E0] font-sans text-[#141414]">
+    <div className="h-[100dvh] w-full flex flex-col overflow-hidden border-4 md:border-8 lg:border-[12px] border-[#141414] bg-[#E4E3E0] font-sans text-[#141414]">
       {/* Header */}
-      <header className="border-b border-[#141414] p-6 flex justify-between items-center bg-[#f0f0ee]">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tighter uppercase italic font-serif">Feed Cost Matrix v1.0</h1>
-          <p className="text-[10px] opacity-60 font-mono tracking-widest">ระบบคำนวณ / จัดการสูตรวัตถุดิบ</p>
+      <header className="border-b border-[#141414] p-4 md:p-6 flex flex-col lg:flex-row justify-between items-center bg-[#f0f0ee] gap-4 shrink-0">
+        <div className="text-center lg:text-left w-full lg:w-auto">
+          <h1 className="text-xl md:text-2xl font-bold tracking-tighter uppercase italic font-serif">Feed Cost Matrix v1.0</h1>
+          <p className="text-sm opacity-60 font-mono tracking-widest mt-1">ระบบคำนวณ / จัดการสูตรวัตถุดิบ</p>
         </div>
-        <div className="flex gap-4 items-center">
-          <div className="bg-[#141414] text-[#E4E3E0] px-4 py-2 text-[10px] font-mono uppercase tracking-wider">
-            สูตรอาหาร: {recipeName || 'ยังไม่ระบุ'} {ingredients.length > 0 ? `(${ingredients.length} items)` : ''}
+        <div className="flex flex-wrap gap-2 md:gap-4 items-center justify-center lg:justify-end w-full lg:w-auto">
+          {user ? (
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold opacity-60 uppercase hidden sm:inline-block">{user.email}</span>
+              <button 
+                onClick={logout}
+                className="border border-[#141414] px-3 py-1.5 md:px-4 md:py-2 text-sm font-bold hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors uppercase tracking-widest flex items-center gap-2"
+              >
+                <LogOut size={14} /> <span className="hidden sm:inline">ออกจากระบบ</span>
+              </button>
+            </div>
+          ) : (
+            <button 
+              onClick={loginWithGoogle}
+              className="border border-[#141414] px-3 py-1.5 md:px-4 md:py-2 text-sm font-bold hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors uppercase tracking-widest flex items-center gap-2 bg-[#f0f0ee]"
+            >
+              <LogIn size={14} /> เข้าสู่ระบบ
+            </button>
+          )}
+
+          <div className="bg-[#141414] text-[#E4E3E0] px-3 py-1.5 md:px-4 md:py-2 text-sm font-mono uppercase tracking-wider">
+            {recipeName ? <span className="hidden sm:inline">สูตรอาหาร: {recipeName}</span> : 'ยังไม่ระบุสูตร'} {ingredients.length > 0 ? `(${ingredients.length})` : ''}
           </div>
           <button 
-            onClick={() => setIngredients([])}
-            className="border border-[#141414] px-4 py-2 text-[10px] font-bold hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors uppercase tracking-widest"
+            onClick={clearTable}
+            className="border border-[#141414] px-3 py-1.5 md:px-4 md:py-2 text-sm font-bold hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors uppercase tracking-widest"
           >
-            ล้างตารางข้อมูล
+            ล้าง
           </button>
           <button 
             onClick={downloadCSV}
             disabled={ingredients.length === 0}
-            className="border border-[#141414] px-4 py-2 text-[10px] font-bold bg-[#f0f0ee] text-[#141414] flex items-center gap-2 hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors uppercase tracking-widest disabled:opacity-30 disabled:cursor-not-allowed"
+            className="border border-[#141414] px-3 py-1.5 md:px-4 md:py-2 text-sm font-bold bg-[#f0f0ee] text-[#141414] flex items-center gap-2 hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors uppercase tracking-widest disabled:opacity-30 disabled:cursor-not-allowed"
           >
             <Download size={14} />
-            ดาวน์โหลด CSV
+            <span className="hidden sm:inline">CSV</span>
           </button>
           <button 
             onClick={downloadPDF}
             disabled={ingredients.length === 0 || isGeneratingPDF}
-            className="border border-[#141414] px-4 py-2 text-[10px] font-bold bg-[#141414] text-[#E4E3E0] flex items-center gap-2 hover:opacity-90 transition-colors uppercase tracking-widest disabled:opacity-30 disabled:cursor-not-allowed"
+            className="border border-[#141414] px-3 py-1.5 md:px-4 md:py-2 text-sm font-bold bg-[#141414] text-[#E4E3E0] flex items-center gap-2 hover:opacity-90 transition-colors uppercase tracking-widest disabled:opacity-30 disabled:cursor-not-allowed"
           >
             <FileText size={14} />
-            {isGeneratingPDF ? 'กำลังสร้าง PDF...' : 'ดาวน์โหลด PDF'}
+            <span className="hidden sm:inline">{isGeneratingPDF ? 'PDF...' : 'PDF'}</span>
           </button>
         </div>
       </header>
 
-      <main className="flex-1 flex overflow-hidden">
+      <main className="flex-1 flex flex-col md:flex-row overflow-hidden">
         {/* Input Sidebar */}
-        <aside className="w-80 border-r border-[#141414] p-6 bg-[#dcdbd7] flex flex-col gap-8 shrink-0 overflow-y-auto">
+        <aside className="w-full md:w-80 border-b md:border-b-0 md:border-r border-[#141414] p-4 md:p-6 bg-[#dcdbd7] flex flex-col gap-6 shrink-0 overflow-y-auto">
           <div className="flex flex-col gap-6">
             <div className="space-y-2 border-b border-[#141414]/10 pb-6">
               <label className="high-density-label">เลือก/ตั้งชื่อสูตรอาหาร</label>
@@ -356,45 +558,84 @@ export default function App() {
               </datalist>
             </div>
 
-            <div className="space-y-4">
-              <h2 className="text-[10px] font-bold uppercase tracking-[0.2em]">รายการวัตถุดิบ</h2>
+            <div className="flex flex-col gap-2">
               <button 
                 onClick={() => {
                   setNewCategory('วัตถุดิบหลัก');
                   setIsModalOpen(true);
                 }}
-                className="w-full bg-[#141414] text-[#E4E3E0] py-6 text-xs font-bold uppercase hover:opacity-90 active:scale-[0.98] transition-all tracking-[0.2em] flex flex-col items-center justify-center gap-3 border-2 border-[#141414]"
+                className="w-full bg-[#141414] text-[#E4E3E0] py-4 text-sm font-bold uppercase hover:opacity-90 active:scale-[0.98] transition-all tracking-[0.2em] flex items-center justify-center gap-3 border-2 border-[#141414]"
               >
-                <div className="p-2 border border-[#E4E3E0]/30 rounded-full">
-                  <Plus size={20} />
+                <div className="p-1 border border-[#E4E3E0]/30 rounded-full">
+                  <Plus size={16} />
                 </div>
-                <span>เพิ่มวัตถุดิบใหม่</span>
+                <span>เพิ่มวัตถุดิบ</span>
               </button>
             </div>
 
             <div className="flex flex-col gap-2">
-              <button 
-                onClick={saveRecipe}
-                disabled={ingredients.length === 0}
-                className="w-full border border-[#141414] py-3 text-[10px] font-bold uppercase hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors disabled:opacity-20 disabled:cursor-not-allowed tracking-widest"
-              >
-                บันทึกสูตรลงประวัติ
-              </button>
+              {activeRecipeId ? (
+                <>
+                  <button 
+                    onClick={updateRecipe}
+                    disabled={ingredients.length === 0}
+                    className="w-full border border-[#141414] py-3 text-sm font-bold uppercase disabled:opacity-20 disabled:cursor-not-allowed tracking-widest bg-[#141414] text-[#E4E3E0] hover:opacity-90 transition-colors"
+                  >
+                    อัปเดตสูตรปัจจุบัน
+                  </button>
+                  <button 
+                    onClick={saveRecipeAsNew}
+                    disabled={ingredients.length === 0}
+                    className="w-full border border-[#141414] py-3 text-sm font-bold uppercase hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors disabled:opacity-20 disabled:cursor-not-allowed tracking-widest"
+                  >
+                    บันทึกเป็นสูตรใหม่
+                  </button>
+                </>
+              ) : (
+                <button 
+                  onClick={saveRecipeAsNew}
+                  disabled={ingredients.length === 0}
+                  className="w-full border border-[#141414] py-3 text-sm font-bold uppercase hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors disabled:opacity-20 disabled:cursor-not-allowed tracking-widest"
+                >
+                  บันทึกสูตรลงประวัติ
+                </button>
+              )}
               <button 
                 onClick={() => setShowHistory(!showHistory)}
-                className={`w-full py-3 text-[10px] font-bold uppercase transition-colors tracking-widest border border-transparent ${showHistory ? 'bg-[#141414] text-[#E4E3E0]' : 'hover:border-[#141414]'}`}
+                className={`w-full py-3 text-sm font-bold uppercase transition-colors tracking-widest border border-transparent ${showHistory ? 'bg-[#141414] text-[#E4E3E0]' : 'hover:border-[#141414]'}`}
               >
                 {showHistory ? 'กลับไปที่ตาราง' : `ดูประวัติ (${history.length})`}
               </button>
             </div>
 
             <div className="space-y-6 pt-6 border-t border-[#141414]/10">
-              <h3 className="text-[10px] font-bold uppercase tracking-[0.1em] opacity-40">รายการที่แนะนำ</h3>
+              <h3 className="text-sm font-bold uppercase tracking-[0.1em] opacity-40">รายการที่แนะนำ</h3>
               
               <div className="flex flex-col gap-6">
+                {(user && dbMaterials.length > 0) ? (
+                  <div className="space-y-2">
+                    <p className="text-sm font-bold text-[#141414]/60 uppercase tracking-widest border-l-2 border-[#141414] pl-2">My Saved Materials</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {dbMaterials.map(mat => (
+                        <button
+                          key={mat.id}
+                          onClick={() => {
+                            if (!ingredients.find(i => i.id === mat.id)) {
+                              setIngredients([...ingredients, { ...mat, usageAmount: 1 }]);
+                            }
+                          }}
+                          className="text-sm px-2 py-1 border border-[#141414]/20 rounded-none hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors font-bold tracking-tight bg-white/30 text-left"
+                        >
+                          {mat.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
                 {(Object.entries(savedCategories) as [string, string[]][]).map(([category, names]) => (
                   <div key={category} className="space-y-2">
-                    <p className="text-[9px] font-bold text-[#141414]/60 uppercase tracking-widest border-l-2 border-[#141414] pl-2">{category}</p>
+                    <p className="text-sm font-bold text-[#141414]/60 uppercase tracking-widest border-l-2 border-[#141414] pl-2">{category}</p>
                     <div className="flex flex-wrap gap-1.5">
                       {names.map(name => (
                         <button
@@ -404,7 +645,7 @@ export default function App() {
                             setNewCategory(category);
                             setIsModalOpen(true);
                           }}
-                          className="text-[9px] px-2 py-1 border border-[#141414]/20 rounded-none hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors font-bold tracking-tight bg-white/30 text-left"
+                          className="text-sm px-2 py-1 border border-[#141414]/20 rounded-none hover:bg-[#141414] hover:text-[#E4E3E0] transition-colors font-bold tracking-tight bg-white/30 text-left"
                         >
                           {name}
                         </button>
@@ -417,12 +658,12 @@ export default function App() {
           </div>
 
           <div className="mt-auto p-4 border border-dashed border-[#141414] opacity-40 bg-[#c9c8c4]">
-            <p className="text-[10px] leading-relaxed uppercase font-medium">
+            <p className="text-sm leading-relaxed uppercase font-medium">
               ข้อมูลปัจจุบัน<br/>
               น้ำหนักเฉลี่ย: {totals.costPerKg.toFixed(2)} ฿/กก.<br/>
-              <span className="text-[8px] opacity-70">BREAKDOWN:</span><br/>
+              <span className="text-sm opacity-70">BREAKDOWN:</span><br/>
               {(Object.entries(totals.byCategory) as [string, number][]).map(([cat, cost]) => (
-                <span key={cat} className="block text-[8px] tracking-tighter">
+                <span key={cat} className="block text-sm tracking-tighter">
                   {cat}: {((cost/totals.cost)*100 || 0).toFixed(1)}%
                 </span>
               ))}
@@ -438,31 +679,44 @@ export default function App() {
                 <h2 className="text-xl font-bold uppercase italic font-serif mb-8 border-b border-[#141414] pb-4">Recipe History Matrix</h2>
                 <div className="grid grid-cols-1 gap-4">
                   {history.length === 0 ? (
-                    <div className="py-20 text-center opacity-30 font-bold uppercase tracking-widest text-xs">No History Found</div>
+                    <div className="py-20 text-center opacity-30 font-bold uppercase tracking-widest text-sm">No History Found</div>
                   ) : (
                     history.map(item => (
                       <div key={item.id} className="border border-[#141414] p-6 bg-white hover:shadow-[8px_8px_0_0_#141414] transition-all flex flex-col gap-4">
                         <div className="flex justify-between items-start">
                           <div>
-                            <p className="text-[10px] font-mono opacity-50 uppercase">{item.date}</p>
+                            <p className="text-sm font-mono opacity-50 uppercase">{item.date || (item.createdAt?.toDate ? item.createdAt.toDate().toLocaleString('th-TH') : '')}</p>
                             <h4 className="text-lg font-bold uppercase tracking-tighter">{item.name}</h4>
                           </div>
-                          <div className="text-right">
-                            <p className="text-[10px] font-bold uppercase text-yellow-600">Cost per KG</p>
-                            <p className="text-3xl font-bold font-mono">฿{item.costPerKg.toFixed(2)}</p>
+                          <div className="text-right flex flex-col items-end gap-2">
+                            <div>
+                              <p className="text-sm font-bold uppercase text-yellow-600">Cost per KG</p>
+                              <p className="text-3xl font-bold font-mono">฿{item.costPerKg.toFixed(2)}</p>
+                            </div>
+                            <button 
+                              onClick={() => {
+                                setRecipeName(item.name);
+                                setIngredients(item.ingredients || []);
+                                setActiveRecipeId(item.id);
+                                setShowHistory(false);
+                              }}
+                              className="text-sm bg-[#141414] text-[#E4E3E0] px-4 py-1.5 font-bold uppercase hover:opacity-80 transition-opacity"
+                            >
+                              เรียกดู/แก้ไขสูตรนี้
+                            </button>
                           </div>
                         </div>
-                        <div className="grid grid-cols-3 gap-4 border-t border-[#141414]/10 pt-4">
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 border-t border-[#141414]/10 pt-4">
                           <div className="space-y-1">
-                            <p className="text-[8px] font-bold uppercase opacity-40">Weight</p>
+                            <p className="text-sm font-bold uppercase opacity-40">Weight</p>
                             <p className="text-sm font-mono">{item.totalWeight.toFixed(2)} kg</p>
                           </div>
                           <div className="space-y-1">
-                            <p className="text-[8px] font-bold uppercase opacity-40">Total Cost</p>
+                            <p className="text-sm font-bold uppercase opacity-40">Total Cost</p>
                             <p className="text-sm font-mono font-bold">฿{item.totalCost.toLocaleString()}</p>
                           </div>
                           <div className="space-y-1 col-span-1">
-                            <p className="text-[8px] font-bold uppercase opacity-40">Breakdown</p>
+                            <p className="text-sm font-bold uppercase opacity-40">Breakdown</p>
                             <div className="flex flex-wrap gap-2">
                               {(Object.entries(item.categoryBreakdown) as [string, number][]).map(([cat, cost]) => (
                                 <span key={cat} className="text-[7px] px-1 bg-slate-100 font-bold border border-slate-200 uppercase whitespace-nowrap">
@@ -481,11 +735,12 @@ export default function App() {
               ingredients.length === 0 ? (
                 <div className="h-full flex flex-col items-center justify-center text-[#141414] opacity-20 gap-4 uppercase tracking-[0.3em]">
                   <Calculator size={64} strokeWidth={1} />
-                  <span className="text-xs font-bold italic serif">ตารางว่างเปล่า</span>
+                  <span className="text-sm font-bold italic serif">ตารางว่างเปล่า</span>
                 </div>
               ) : (
-                <table className="w-full text-left border-collapse">
-                  <thead className="bg-[#f0f0ee] sticky top-0 z-10">
+                <div className="w-full">
+                  <table className="w-full text-left border-collapse min-w-[900px]">
+                    <thead className="bg-[#f0f0ee] sticky top-0 z-10 shadow-sm">
                     <tr className="border-b border-[#141414]">
                       <th className="high-density-table-head w-16">ลำดับ</th>
                       <th className="high-density-table-head">วัตถุดิบ (Ingredient)</th>
@@ -497,7 +752,7 @@ export default function App() {
                       <th className="high-density-table-head text-center w-12"></th>
                     </tr>
                   </thead>
-                  <tbody className="text-sm font-mono">
+                  <tbody className="text-base font-mono">
                     <AnimatePresence initial={false}>
                       {ingredients.map((item, idx) => (
                         <motion.tr 
@@ -511,22 +766,39 @@ export default function App() {
                             {(idx + 1).toString().padStart(2, '0')}
                           </td>
                           <td className="high-density-table-cell font-sans font-bold uppercase tracking-tight">
-                            <span className="text-[8px] bg-[#141414]/10 group-hover:bg-[#E4E3E0]/20 px-1 py-0.5 rounded-sm mr-2 font-mono">{item.category}</span>
+                            <span className="text-sm bg-[#141414]/10 group-hover:bg-[#E4E3E0]/20 px-1 py-0.5 rounded-sm mr-2 font-mono">{item.category}</span>
                             {item.name}
                           </td>
                           <td className="high-density-table-cell text-right">
                             {item.weightPerBag.toFixed(2)} กก.
                           </td>
-                          <td className="high-density-table-cell text-right font-bold">
-                            ฿{item.pricePerBag.toLocaleString()}
+                          <td className="high-density-table-cell text-right font-bold w-32">
+                            <div className="flex items-center justify-end gap-1">
+                              <span>฿</span>
+                              <input 
+                                type="number" 
+                                value={item.pricePerBag}
+                                onChange={(e) => updateIngredientPrice(item.id, parseFloat(e.target.value) || 0)}
+                                className="w-16 bg-transparent text-right border-b border-[#141414]/30 group-hover:border-[#E4E3E0]/50 focus:outline-none"
+                              />
+                            </div>
                           </td>
-                          <td className="high-density-table-cell text-right text-blue-800">
-                            {item.usageAmount} {item.usageUnit === 'kg' ? 'กก.' : 'กระสอบ'}
+                          <td className="high-density-table-cell text-right text-blue-800 group-hover:text-[#93c5fd]">
+                            <div className="flex items-center justify-end gap-2">
+                              <button onClick={() => updateIngredientUsage(item.id, -1)} className="p-0.5 border border-[#141414]/20 group-hover:border-[#E4E3E0]/50 hover:bg-[#E4E3E0]/20 rounded-sm">
+                                <Minus size={12} />
+                              </button>
+                              <span className="w-8 text-center">{item.usageAmount}</span>
+                              <button onClick={() => updateIngredientUsage(item.id, 1)} className="p-0.5 border border-[#141414]/20 group-hover:border-[#E4E3E0]/50 hover:bg-[#E4E3E0]/20 rounded-sm">
+                                <Plus size={12} />
+                              </button>
+                              <span className="text-sm ml-1">{item.usageUnit === 'kg' ? 'กก.' : 'ถุง'}</span>
+                            </div>
                           </td>
                           <td className="high-density-table-cell text-right opacity-60">
                             {(item.usageUnit === 'kg' ? item.usageAmount : (item.weightPerBag * item.usageAmount)).toFixed(2)} กก.
                           </td>
-                          <td className="high-density-table-cell text-right font-bold text-green-700">
+                          <td className="high-density-table-cell text-right font-bold text-green-700 group-hover:text-[#86efac]">
                             ฿{(item.usageUnit === 'kg' ? (item.pricePerBag / (item.weightPerBag || 1)) * item.usageAmount : item.pricePerBag * item.usageAmount).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}
                           </td>
                           <td className="high-density-table-cell text-center p-0">
@@ -541,41 +813,42 @@ export default function App() {
                       ))}
                     </AnimatePresence>
                   </tbody>
-                </table>
+                  </table>
+                </div>
               )
             )}
           </div>
 
           {/* Results Summary Section */}
-          <div className="h-48 shrink-0 border-t border-[#141414] bg-[#141414] text-[#E4E3E0] p-8 flex justify-between items-end relative overflow-hidden">
+          <div className="shrink-0 border-t border-[#141414] bg-[#141414] text-[#E4E3E0] p-6 lg:p-8 flex flex-col lg:flex-row justify-between items-center lg:items-end relative overflow-hidden gap-6">
             {/* Background Accent */}
-            <div className="absolute top-0 right-0 w-64 h-full bg-[#1a1a1a] border-l border-[#141414] -skew-x-12 translate-x-12" />
+            <div className="absolute top-0 right-0 w-64 h-full bg-[#1a1a1a] border-l border-[#141414] -skew-x-12 translate-x-12 hidden lg:block" />
             
-            <div className="flex gap-12 relative z-10">
-              <div className="space-y-1">
-                <p className="text-[10px] uppercase opacity-40 tracking-[0.2em] font-bold">น้ำหนักรวมทั้งหมด</p>
-                <div className="flex items-baseline gap-2">
-                  <p className="text-4xl font-bold font-mono tracking-tighter">
+            <div className="flex flex-wrap gap-6 lg:gap-12 relative z-10 w-full lg:w-auto mt-4 lg:mt-0 justify-center lg:justify-start">
+              <div className="space-y-1 text-center lg:text-left">
+                <p className="text-sm uppercase opacity-40 tracking-[0.2em] font-bold">น้ำหนักรวมทั้งหมด</p>
+                <div className="flex items-baseline justify-center lg:justify-start gap-2">
+                  <p className="text-3xl lg:text-4xl font-bold font-mono tracking-tighter">
                     {totals.weight.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </p>
-                  <span className="text-xs font-bold uppercase opacity-30 tracking-widest">กก.</span>
+                  <span className="text-sm font-bold uppercase opacity-30 tracking-widest">กก.</span>
                 </div>
               </div>
-              <div className="space-y-1">
-                <p className="text-[10px] uppercase opacity-40 tracking-[0.2em] font-bold">ต้นทุนรวมทั้งหมด</p>
-                <div className="flex items-baseline gap-2">
-                  <p className="text-4xl font-bold font-mono tracking-tighter">
+              <div className="space-y-1 text-center lg:text-left">
+                <p className="text-sm uppercase opacity-40 tracking-[0.2em] font-bold">ต้นทุนรวมทั้งหมด</p>
+                <div className="flex items-baseline justify-center lg:justify-start gap-2">
+                  <p className="text-3xl lg:text-4xl font-bold font-mono tracking-tighter">
                     {totals.cost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </p>
-                  <span className="text-xs font-bold uppercase opacity-30 tracking-widest">฿</span>
+                  <span className="text-sm font-bold uppercase opacity-30 tracking-widest">฿</span>
                 </div>
               </div>
             </div>
 
-            <div className="text-right space-y-1 bg-[#1a1a1a] p-6 border border-[#2a2a2a] relative z-10 shadow-2xl">
-              <p className="text-[10px] uppercase font-bold text-yellow-400 tracking-[0.2em]">ต้นทุนเฉลี่ยต่อกิโลกรัม</p>
-              <div className="flex items-baseline justify-end gap-2 text-white">
-                <p className="text-6xl font-bold font-mono tracking-tighter leading-none">
+            <div className="text-center lg:text-right space-y-1 bg-[#1a1a1a] p-4 lg:p-6 border border-[#2a2a2a] relative z-10 shadow-2xl w-full lg:w-auto">
+              <p className="text-sm uppercase font-bold text-yellow-400 tracking-[0.2em]">ต้นทุนเฉลี่ยต่อกิโลกรัม</p>
+              <div className="flex items-baseline justify-center lg:justify-end gap-2 text-white">
+                <p className="text-4xl lg:text-6xl font-bold font-mono tracking-tighter leading-none">
                   {totals.costPerKg.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </p>
                 <span className="text-sm font-bold opacity-40 tracking-widest uppercase italic font-serif">฿/กก.</span>
@@ -585,7 +858,7 @@ export default function App() {
         </section>
       </main>
 
-      <footer className="border-t border-[#141414] p-3 text-[9px] font-mono flex justify-between opacity-40 uppercase tracking-[0.2em] bg-[#f0f0ee]">
+      <footer className="border-t border-[#141414] p-3 text-sm font-mono flex justify-between opacity-40 uppercase tracking-[0.2em] bg-[#f0f0ee]">
         <div className="flex items-center gap-4">
           <span className="flex items-center gap-1.5">
             <div className="w-1.5 h-1.5 bg-green-500 rounded-full" />
@@ -621,7 +894,7 @@ export default function App() {
               <div className="flex justify-between items-start">
                 <div>
                   <h2 className="text-xl font-bold uppercase italic font-serif">เพิ่มวัตถุดิบ</h2>
-                  <p className="text-[10px] font-mono opacity-50 uppercase tracking-widest">ป้อนข้อมูลลงตาราง</p>
+                  <p className="text-sm font-mono opacity-50 uppercase tracking-widest">ป้อนข้อมูลลงตาราง</p>
                 </div>
                 <button 
                   onClick={() => setIsModalOpen(false)}
@@ -635,16 +908,25 @@ export default function App() {
                 <div className="space-y-4">
                   <div className="space-y-1">
                     <label className="high-density-label">หมวดหมู่</label>
-                    <div className="flex flex-wrap gap-2">
-                      {Object.keys(savedCategories).map(cat => (
-                        <button
-                          key={cat}
-                          onClick={() => setNewCategory(cat)}
-                          className={`text-[9px] px-3 py-1.5 border border-[#141414] font-bold uppercase transition-all ${newCategory === cat ? 'bg-[#141414] text-[#E4E3E0]' : 'bg-transparent text-[#141414] hover:bg-[#141414]/5'}`}
-                        >
-                          {cat}
-                        </button>
-                      ))}
+                    <div className="flex flex-col gap-2">
+                      <div className="flex flex-wrap gap-2">
+                        {Object.keys(savedCategories).map(cat => (
+                          <button
+                            key={cat}
+                            onClick={() => setNewCategory(cat)}
+                            className={`text-sm px-3 py-1.5 border border-[#141414] font-bold uppercase transition-all ${newCategory === cat ? 'bg-[#141414] text-[#E4E3E0]' : 'bg-transparent text-[#141414] hover:bg-[#141414]/5'}`}
+                          >
+                            {cat}
+                          </button>
+                        ))}
+                      </div>
+                      <input 
+                        type="text" 
+                        value={newCategory} 
+                        onChange={(e) => setNewCategory(e.target.value)} 
+                        placeholder="...หรือพิมพ์เพิ่มหมวดหมู่ใหม่"
+                        className="high-density-input font-bold text-sm mt-2" 
+                      />
                     </div>
                   </div>
 
@@ -667,8 +949,8 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-8">
-                  <div className="space-y-1">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 md:gap-8">
+                  <div className="flex flex-col justify-end space-y-1">
                     <label className="high-density-label">น้ำหนักต่อบรรจุภัณฑ์ (กก.)</label>
                     <input 
                       type="number" 
@@ -678,19 +960,19 @@ export default function App() {
                       onChange={(e) => setNewWeight(e.target.value)}
                     />
                   </div>
-                  <div className="space-y-1">
+                  <div className="flex flex-col justify-end space-y-1">
                     <div className="flex justify-between items-end">
                       <label className="high-density-label">ปริมาณที่ใช้</label>
                       <div className="flex gap-1 pb-1">
                         <button 
                           onClick={() => setNewUsageUnit('bag')} 
-                          className={`text-[8px] px-2 py-0.5 border border-[#141414] font-bold uppercase transition-all ${newUsageUnit === 'bag' ? 'bg-[#141414] text-[#E4E3E0]' : 'bg-transparent text-[#141414]'}`}
+                          className={`text-sm px-2 py-0.5 border border-[#141414] font-bold uppercase transition-all ${newUsageUnit === 'bag' ? 'bg-[#141414] text-[#E4E3E0]' : 'bg-transparent text-[#141414]'}`}
                         >
                           กระสอบ
                         </button>
                         <button 
                           onClick={() => setNewUsageUnit('kg')}
-                          className={`text-[8px] px-2 py-0.5 border border-[#141414] font-bold uppercase transition-all ${newUsageUnit === 'kg' ? 'bg-[#141414] text-[#E4E3E0]' : 'bg-transparent text-[#141414]'}`}
+                          className={`text-sm px-2 py-0.5 border border-[#141414] font-bold uppercase transition-all ${newUsageUnit === 'kg' ? 'bg-[#141414] text-[#E4E3E0]' : 'bg-transparent text-[#141414]'}`}
                         >
                           กิโลกรัม
                         </button>
@@ -752,15 +1034,15 @@ export default function App() {
           {/* Key Metrics */}
           <div className="grid grid-cols-3 gap-6 mb-10">
             <div className="bg-[#f3f4f6] p-6 border-l-4 border-[#000000]">
-              <p className="text-xs font-bold text-[#6b7280] uppercase tracking-widest mb-1">Total Weight / น้ำหนักรวม</p>
+              <p className="text-sm font-bold text-[#6b7280] uppercase tracking-widest mb-1">Total Weight / น้ำหนักรวม</p>
               <p className="text-3xl font-extrabold">{totals.weight.toFixed(2)} <span className="text-base text-[#6b7280]">KG.</span></p>
             </div>
             <div className="bg-[#f3f4f6] p-6 border-l-4 border-[#000000]">
-              <p className="text-xs font-bold text-[#6b7280] uppercase tracking-widest mb-1">Total Cost / ต้นทุนรวม</p>
+              <p className="text-sm font-bold text-[#6b7280] uppercase tracking-widest mb-1">Total Cost / ต้นทุนรวม</p>
               <p className="text-3xl font-extrabold">{totals.cost.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} <span className="text-base text-[#6b7280]">฿</span></p>
             </div>
             <div className="bg-[#000000] text-[#ffffff] p-6">
-              <p className="text-xs font-bold text-[#d1d5db] uppercase tracking-widest mb-1">Avg Cost / ต้นทุนเฉลี่ยต่อ กก.</p>
+              <p className="text-sm font-bold text-[#d1d5db] uppercase tracking-widest mb-1">Avg Cost / ต้นทุนเฉลี่ยต่อ กก.</p>
               <p className="text-3xl font-extrabold text-[#d2ff00]">{totals.costPerKg.toFixed(2)} <span className="text-base text-[#ffffff80]">฿/KG.</span></p>
             </div>
           </div>
@@ -788,7 +1070,7 @@ export default function App() {
                   <tr key={item.id} className={idx % 2 === 0 ? "bg-[#ffffff]" : "bg-[#f9fafb]"}>
                     <td className="py-3 px-4 text-left border border-[#d1d5db] text-[#6b7280]">{idx + 1}</td>
                     <td className="py-3 px-4 text-left border border-[#d1d5db] font-bold">{item.name}</td>
-                    <td className="py-3 px-4 text-right border border-[#d1d5db] text-xs">
+                    <td className="py-3 px-4 text-right border border-[#d1d5db] text-sm">
                       <span className={isHighlight ? "bg-[#e5e7eb] px-2 py-1" : ""}>{item.category}</span>
                     </td>
                     <td className="py-3 px-4 text-right border border-[#d1d5db]">
@@ -833,7 +1115,7 @@ export default function App() {
                 })}
               </div>
             </div>
-            <div className="w-64 pt-6 text-center text-xs text-[#9ca3af]">
+            <div className="w-64 pt-6 text-center text-sm text-[#9ca3af]">
               <div className="w-40 h-px bg-[#d1d5db] mx-auto mb-4 mt-8"></div>
               <p>ผู้คำนวณ / Approved By</p>
               <p className="mt-2">วันที่ ________/________/________</p>
@@ -841,7 +1123,7 @@ export default function App() {
           </div>
           
           {/* Footer */}
-          <div className="mt-16 text-center text-[10px] text-[#9ca3af] uppercase tracking-widest border-t border-[#e5e7eb] pt-4">
+          <div className="mt-16 text-center text-sm text-[#9ca3af] uppercase tracking-widest border-t border-[#e5e7eb] pt-4">
             Generated by Feed Cost Matrix System &copy; {new Date().getFullYear()}
           </div>
         </div>

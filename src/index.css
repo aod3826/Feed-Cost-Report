@@ -21,17 +21,17 @@
 }
 
 .high-density-input {
-  @apply w-full bg-transparent border-b border-[#141414] py-1 text-sm focus:outline-none placeholder:opacity-30;
+  @apply w-full bg-transparent border-b border-[#141414] py-2 text-base md:text-lg focus:outline-none placeholder:opacity-30;
 }
 
 .high-density-label {
-  @apply text-[10px] uppercase font-bold opacity-50 tracking-wider;
+  @apply text-xs md:text-sm uppercase font-bold opacity-60 tracking-wider;
 }
 
 .high-density-table-head {
-  @apply p-4 border-r border-[#141414] text-[10px] font-bold uppercase italic font-serif;
+  @apply p-4 border-r border-[#141414] text-sm md:text-base font-bold uppercase italic font-serif whitespace-nowrap;
 }
 
 .high-density-table-cell {
-  @apply p-4 border-r border-[#141414];
+  @apply p-4 border-r border-[#141414] text-sm md:text-base whitespace-nowrap;
 }

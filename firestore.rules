@@ -1,0 +1,70 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidMaterial(data) {
+      return data.keys().hasAll(['userId', 'name', 'category', 'weightPerBag', 'pricePerBag', 'usageUnit', 'createdAt', 'updatedAt'])
+        && data.keys().size() >= 8
+        && data.userId == request.auth.uid
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && data.category is string && data.category.size() > 0 && data.category.size() <= 50
+        && data.weightPerBag is number
+        && data.pricePerBag is number
+        && data.usageUnit is string && data.usageUnit.size() <= 20
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /materials/{materialId} {
+      allow read: if isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(materialId) && isValidMaterial(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(materialId) && isValidMaterial(incoming()) 
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'weightPerBag', 'pricePerBag', 'usageUnit', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(materialId) && existing().userId == request.auth.uid;
+    }
+
+    function isValidRecipe(data) {
+      return data.keys().hasAll(['userId', 'name', 'createdAt', 'totalWeight', 'totalCost', 'costPerKg'])
+        && data.userId == request.auth.uid
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && data.createdAt is timestamp
+        && data.totalWeight is number
+        && data.totalCost is number
+        && data.costPerKg is number;
+    }
+
+    match /recipes/{recipeId} {
+      allow read: if isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(recipeId) && isValidRecipe(incoming()) && incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isValidId(recipeId) && isValidRecipe(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'totalWeight', 'totalCost', 'costPerKg', 'categoryBreakdown', 'ingredients']);
+      allow delete: if isSignedIn() && isValidId(recipeId) && existing().userId == request.auth.uid;
+    }
+  }
+}

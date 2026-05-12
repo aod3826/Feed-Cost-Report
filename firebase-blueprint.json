@@ -1,0 +1,46 @@
+{
+  "entities": {
+    "Material": {
+      "title": "Material",
+      "description": "Master list of feed ingredients",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "weightPerBag": { "type": "number" },
+        "pricePerBag": { "type": "number" },
+        "usageUnit": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["userId", "name", "category", "weightPerBag", "pricePerBag", "usageUnit", "createdAt", "updatedAt"]
+    },
+    "Recipe": {
+      "title": "Recipe",
+      "description": "Saved recipe history",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "totalWeight": { "type": "number" },
+        "totalCost": { "type": "number" },
+        "costPerKg": { "type": "number" },
+        "categoryBreakdown": { "type": "object" },
+        "ingredients": { "type": "array" }
+      },
+      "required": ["userId", "name", "createdAt", "totalWeight", "totalCost", "costPerKg"]
+    }
+  },
+  "firestore": {
+    "materials/{materialId}": {
+      "schema": "Material",
+      "description": "Master list of materials for each user"
+    },
+    "recipes/{recipeId}": {
+      "schema": "Recipe",
+      "description": "History of calculated recipes for each user"
+    }
+  }
+}
