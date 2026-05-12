@@ -1,0 +1,37 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Space+Mono:wght@400;700&family=Playfair+Display:ital,wght@0,700;1,700&family=Noto+Sans+Thai:wght@300;400;500;600;700&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Noto Sans Thai", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Space Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-serif: "Playfair Display", ui-serif, Georgia, Cambria, "Times New Roman", Times, serif;
+}
+
+@layer base {
+  body {
+    @apply bg-[#E4E3E0] text-[#141414] antialiased;
+    margin: 0;
+    height: 100vh;
+    overflow: hidden;
+  }
+}
+
+.high-density-border {
+  border: 1px solid #141414;
+}
+
+.high-density-input {
+  @apply w-full bg-transparent border-b border-[#141414] py-1 text-sm focus:outline-none placeholder:opacity-30;
+}
+
+.high-density-label {
+  @apply text-[10px] uppercase font-bold opacity-50 tracking-wider;
+}
+
+.high-density-table-head {
+  @apply p-4 border-r border-[#141414] text-[10px] font-bold uppercase italic font-serif;
+}
+
+.high-density-table-cell {
+  @apply p-4 border-r border-[#141414];
+}

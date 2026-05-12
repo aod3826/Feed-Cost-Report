@@ -1,0 +1,6 @@
+{
+  "name": "เครื่องคำนวณต้นทุนอาหาร (Feed Cost Calculator)",
+  "description": "คำนวณต้นทุนวัตถุดิบ น้ำหนักรวม และต้นทุนต่อกิโลกรัมสำหรับสูตรอาหารของคุณ",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
